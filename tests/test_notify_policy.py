@@ -1,0 +1,252 @@
+import importlib.util
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+_SPEC = importlib.util.spec_from_file_location(
+    "notify_slack_policy",
+    Path(__file__).resolve().parent.parent / "scripts" / "notify_slack.py",
+)
+notify_slack = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(notify_slack)
+
+DAY_1 = datetime(2026, 12, 13, 0, 17, tzinfo=UTC)
+DAY_1_LATER = datetime(2026, 12, 13, 12, 17, tzinfo=UTC)
+DAY_2 = datetime(2026, 12, 14, 6, 17, tzinfo=UTC)
+
+OK = {"status": "ok", "success": True}
+SLOW = {"status": "slow", "success": True}
+FAIL = {"status": "fail", "success": False, "failure_stage": "entry_point"}
+TIMED_OUT = {"status": "slow", "success": False, "timed_out": True}
+
+
+@pytest.mark.parametrize("result", [FAIL, SLOW, TIMED_OUT, None])
+def test_anything_but_ok_is_always_posted(result) -> None:
+    quiet_day = {"last_ok_post_date": "2026-12-13"}
+    assert notify_slack.decide_post(result, quiet_day, DAY_1_LATER) == (True, None)
+
+
+def test_first_ok_of_the_day_is_a_heartbeat() -> None:
+    state = {"last_ok_post_date": "2026-12-12", "quiet_ok_runs": 2}
+    post, note = notify_slack.decide_post(OK, state, DAY_1)
+
+    assert post
+    assert note.startswith("*Daily heartbeat:*")
+    assert "2 other OK runs since the last message" in note
+
+
+def test_ok_with_no_history_is_a_heartbeat() -> None:
+    post, note = notify_slack.decide_post(OK, {}, DAY_1)
+    assert post
+    assert "0 other OK runs" in note
+
+
+def test_later_ok_on_the_same_day_is_quiet() -> None:
+    state = {"last_ok_post_date": "2026-12-13"}
+    assert notify_slack.decide_post(OK, state, DAY_1_LATER) == (False, None)
+
+
+def test_manual_ok_run_is_always_posted() -> None:
+    state = {"last_ok_post_date": "2026-12-13"}
+    post, _ = notify_slack.decide_post(OK, state, DAY_1_LATER, manual=True)
+    assert post
+
+
+def test_ok_after_unsuccessful_runs_is_a_recovery() -> None:
+    state = {
+        "last_ok_post_date": "2026-12-13",
+        "unsuccessful_runs": 2,
+        "unsuccessful_since": "2026-12-13T00:17:00+00:00",
+    }
+    post, note = notify_slack.decide_post(OK, state, DAY_1_LATER)
+
+    assert post
+    assert note == (
+        "*Recovered:* first OK run after 2 unsuccessful runs, "
+        "since 2026-12-13 00:17 UTC."
+    )
+
+
+def test_recovery_note_survives_a_bad_timestamp() -> None:
+    state = {"unsuccessful_runs": 1, "unsuccessful_since": "garbage"}
+    _, note = notify_slack.decide_post(OK, state, DAY_1)
+    assert note == "*Recovered:* first OK run after 1 unsuccessful run."
+
+
+def test_quiet_ok_is_counted() -> None:
+    state = {"last_ok_post_date": "2026-12-13", "quiet_ok_runs": 1}
+    new = notify_slack.next_state(OK, state, DAY_1_LATER, attempted=False, posted=False)
+    assert new["quiet_ok_runs"] == 2
+    assert new["last_ok_post_date"] == "2026-12-13"
+
+
+def test_posted_ok_records_the_day_and_clears_counters() -> None:
+    state = {"quiet_ok_runs": 3, "unsuccessful_runs": 2, "unsuccessful_since": "x"}
+    new = notify_slack.next_state(OK, state, DAY_1, attempted=True, posted=True)
+    assert new == {
+        "last_ok_post_date": "2026-12-13",
+        "quiet_ok_runs": 0,
+        "unsuccessful_runs": 0,
+        "unsuccessful_since": None,
+    }
+
+
+def test_ok_whose_message_failed_is_retried_next_run() -> None:
+    state = {"last_ok_post_date": "2026-12-12", "quiet_ok_runs": 1}
+    new = notify_slack.next_state(OK, state, DAY_1, attempted=True, posted=False)
+    assert new["last_ok_post_date"] == "2026-12-12"
+    assert new["quiet_ok_runs"] == 1
+
+
+def test_failures_count_from_the_first_one() -> None:
+    first = notify_slack.next_state(FAIL, {}, DAY_1, attempted=True, posted=True)
+    second = notify_slack.next_state(
+        None, first, DAY_1_LATER, attempted=True, posted=False
+    )
+    assert first["unsuccessful_runs"] == 1
+    assert second["unsuccessful_runs"] == 2
+    assert second["unsuccessful_since"] == "2026-12-13T00:17:00+00:00"
+
+
+def test_posted_failure_resets_the_quiet_count() -> None:
+    state = {"quiet_ok_runs": 2}
+    new = notify_slack.next_state(FAIL, state, DAY_1, attempted=True, posted=True)
+    assert new["quiet_ok_runs"] == 0
+
+
+def test_startup_that_never_finished_counts_as_unsuccessful() -> None:
+    new = notify_slack.next_state(TIMED_OUT, {}, DAY_1, attempted=True, posted=True)
+    assert new["unsuccessful_runs"] == 1
+
+
+def test_posted_slow_run_ends_the_streak_but_is_not_the_daily_ok() -> None:
+    state = {"unsuccessful_runs": 1, "unsuccessful_since": "x"}
+    new = notify_slack.next_state(SLOW, state, DAY_1, attempted=True, posted=True)
+    assert new["unsuccessful_runs"] == 0
+    assert new["last_ok_post_date"] is None
+
+
+@pytest.mark.parametrize("content", ["", "not json", "[1, 2]", '{"quiet_ok_runs": -4}'])
+def test_unreadable_state_is_treated_as_empty(tmp_path, content) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(content)
+    state = notify_slack.load_state(path)
+    assert notify_slack._count(state, "quiet_ok_runs") == 0
+
+
+class _Run:
+    """Drives main() against a fake webhook, one monitor run per call."""
+
+    def __init__(self, tmp_path: Path, monkeypatch, state: bool = True) -> None:
+        self.tmp_path = tmp_path
+        self.monkeypatch = monkeypatch
+        self.sent: list[dict] = []
+        self.count = 0
+        self.state_path = tmp_path / "state" / "slack.json"
+        monkeypatch.setattr(notify_slack, "OUTPUT_DIR", tmp_path / "output")
+        monkeypatch.setattr(
+            notify_slack, "send_via_webhook", lambda _url, payload: self._send(payload)
+        )
+        monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.example/x")
+        monkeypatch.setenv("SLACK_MENTION_USER_ID", "U123")
+        monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+        monkeypatch.delenv("SLACK_CHANNEL_ID", raising=False)
+        monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+        if state:
+            monkeypatch.setenv("SLACK_NOTIFY_STATE_FILE", str(self.state_path))
+        else:
+            monkeypatch.delenv("SLACK_NOTIFY_STATE_FILE", raising=False)
+        self.fail_next_send = False
+
+    def _send(self, payload: dict) -> None:
+        if self.fail_next_send:
+            self.fail_next_send = False
+            raise OSError("slack is down")
+        self.sent.append(payload)
+
+    def __call__(self, result: dict | None, now: datetime) -> str | None:
+        self.count += 1
+        output = self.tmp_path / "output"
+        for old in output.glob("*/result.json"):
+            old.unlink()
+        if result is not None:
+            run_dir = output / f"run-{self.count:03d}"
+            run_dir.mkdir(parents=True)
+            (run_dir / "result.json").write_text(json.dumps(result))
+        self.monkeypatch.setattr(notify_slack, "_now", lambda: now)
+        before = len(self.sent)
+        assert notify_slack.main() == 0
+        if len(self.sent) == before:
+            return None
+        return self.sent[-1]["blocks"][0]["text"]["text"]
+
+
+def test_main_posts_failures_recoveries_and_one_ok_a_day(tmp_path, monkeypatch) -> None:
+    run = _Run(tmp_path, monkeypatch)
+
+    heartbeat = run(OK, DAY_1)
+    assert "*Daily heartbeat:*" in heartbeat and "0 other OK runs" in heartbeat
+    assert run(OK, DAY_1_LATER) is None
+
+    failure = run(FAIL, DAY_1_LATER)
+    assert failure.startswith("<@U123>")
+    assert run(None, DAY_1_LATER).startswith("<@U123>")
+
+    recovery = run(OK, DAY_1_LATER)
+    assert "*Recovered:* first OK run after 2 unsuccessful runs" in recovery
+    assert "<@U123>" not in recovery
+
+    assert run(OK, DAY_1_LATER) is None
+    assert run(OK, DAY_1_LATER) is None
+    next_day = run(OK, DAY_2)
+    assert "2 other OK runs since the last message" in next_day
+
+    assert run(SLOW, DAY_2) is not None
+    assert run(OK, DAY_2) is None
+    assert len(run.sent) == 6
+
+
+def test_main_retries_an_ok_message_that_did_not_go_out(tmp_path, monkeypatch) -> None:
+    run = _Run(tmp_path, monkeypatch)
+    run.fail_next_send = True
+
+    assert run(OK, DAY_1) is None
+    assert "*Daily heartbeat:*" in run(OK, DAY_1_LATER)
+
+
+def test_main_keeps_recovery_after_an_unsent_failure(tmp_path, monkeypatch) -> None:
+    run = _Run(tmp_path, monkeypatch)
+    run(OK, DAY_1)
+    run.fail_next_send = True
+
+    assert run(FAIL, DAY_1_LATER) is None
+    assert "*Recovered:*" in run(OK, DAY_1_LATER)
+
+
+def test_main_posts_a_manual_ok_run(tmp_path, monkeypatch) -> None:
+    run = _Run(tmp_path, monkeypatch)
+    run(OK, DAY_1)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+
+    assert run(OK, DAY_1_LATER) is not None
+
+
+def test_main_without_state_file_posts_every_run(tmp_path, monkeypatch) -> None:
+    run = _Run(tmp_path, monkeypatch, state=False)
+
+    first = run(OK, DAY_1)
+    second = run(OK, DAY_1_LATER)
+
+    assert first is not None and second is not None
+    assert "heartbeat" not in first
+    assert not run.state_path.exists()
+
+
+def test_main_without_destination_leaves_state_alone(tmp_path, monkeypatch) -> None:
+    run = _Run(tmp_path, monkeypatch)
+    monkeypatch.delenv("SLACK_WEBHOOK_URL")
+
+    assert run(OK, DAY_1) is None
+    assert not run.state_path.exists()

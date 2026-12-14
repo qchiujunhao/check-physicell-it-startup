@@ -1,9 +1,14 @@
-"""Post a per-run status message to Slack for every monitor run.
+"""Post the monitor's status to Slack.
 
-Unlike ``evaluate_alert.py`` (which only pages after repeated failures), this
-sends one Slack message on every run regardless of outcome -- success, slow, or
-fail. It is best-effort: a Slack problem is reported as a warning but does not
-fail the job.
+A run that failed, was slow, or left no result is always posted. OK runs are
+kept quiet when ``SLACK_NOTIFY_STATE_FILE`` is set: one is posted only when it
+is the first OK message of the UTC day (a heartbeat showing that the monitor
+itself still runs), when it follows unsuccessful runs (a recovery), or when the
+run was started by hand. Without that variable every run is posted.
+
+It is best-effort: a Slack problem is reported as a warning but does not fail
+the job. ``evaluate_alert.py`` is a separate path that only pages after
+repeated failures.
 
 Two delivery modes, preferred in this order:
 
@@ -16,6 +21,7 @@ Two delivery modes, preferred in this order:
 
 import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -116,9 +122,12 @@ def _is_failure(result: dict) -> bool:
     return status == "fail"
 
 
-def summary_text(result: dict, run_url: str | None) -> str:
+def summary_text(result: dict, run_url: str | None, note: str | None = None) -> str:
     prefix = _failure_mention() if _is_failure(result) else ""
-    return prefix + "\n".join(_summary_lines(result, run_url))
+    lines = _summary_lines(result, run_url)
+    if note:
+        lines.insert(1, note)
+    return prefix + "\n".join(lines)
 
 
 def missing_result_text(run_url: str | None) -> str:
@@ -136,14 +145,16 @@ def _section(text: str) -> dict:
     return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
 
 
-def build_slack_payload(result: dict, run_url: str | None) -> dict:
+def build_slack_payload(
+    result: dict, run_url: str | None, note: str | None = None
+) -> dict:
     status = result.get("status") or ("ok" if result.get("success") else "fail")
     label = _LABEL.get(status, "FAIL")
     text = f"PhysiCell Startup Monitor: {label}"
     seconds = result.get("startup_seconds")
     if seconds is not None:
         text += f" ({seconds:.1f}s)"
-    return {"text": text, "blocks": [_section(summary_text(result, run_url))]}
+    return {"text": text, "blocks": [_section(summary_text(result, run_url, note))]}
 
 
 def build_missing_result_payload(run_url: str | None) -> dict:
@@ -158,6 +169,7 @@ def send_via_bot(
     channel: str,
     run: tuple[Path, dict] | None,
     run_url: str | None,
+    note: str | None = None,
 ) -> None:
     from slack_sdk import WebClient
 
@@ -167,7 +179,7 @@ def send_via_bot(
         return
 
     run_dir, result = run
-    comment = summary_text(result, run_url)
+    comment = summary_text(result, run_url, note)
     screenshot = screenshot_for(run_dir, result)
     if screenshot is not None:
         client.files_upload_v2(
@@ -194,6 +206,132 @@ def send_via_webhook(url: str, payload: dict) -> None:
         response.read()
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _state_file() -> Path | None:
+    raw = os.getenv("SLACK_NOTIFY_STATE_FILE", "").strip()
+    return Path(raw) if raw else None
+
+
+def _is_manual_run() -> bool:
+    return os.getenv("GITHUB_EVENT_NAME", "").strip() == "workflow_dispatch"
+
+
+def load_state(path: Path) -> dict:
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _count(state: dict, key: str) -> int:
+    value = state.get(key)
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _status(result: dict | None) -> str:
+    if result is None:
+        return "fail"
+    return result.get("status") or ("ok" if result.get("success") else "fail")
+
+
+def _succeeded(result: dict | None) -> bool:
+    """False for a failed run, a missing result, or a startup that never finished."""
+    if result is None or _status(result) == "fail":
+        return False
+    return result.get("success") is not False
+
+
+def decide_post(
+    result: dict | None, state: dict, now: datetime, manual: bool = False
+) -> tuple[bool, str | None]:
+    """Whether to post this run, and the line explaining why an OK run is posted.
+
+    Anything other than an OK run is always posted. An OK run is posted when it
+    ends a streak of unsuccessful runs, when no OK message has been posted yet
+    on this UTC day, or when the run was started by hand.
+    """
+    if _status(result) != "ok":
+        return True, None
+
+    unsuccessful = _count(state, "unsuccessful_runs")
+    if unsuccessful:
+        runs = _plural(unsuccessful, "unsuccessful run")
+        note = f"*Recovered:* first OK run after {runs}"
+        since = _since_text(state.get("unsuccessful_since"))
+        if since:
+            note += f", since {since}"
+        return True, note + "."
+
+    if state.get("last_ok_post_date") != now.date().isoformat():
+        quiet = _plural(_count(state, "quiet_ok_runs"), "other OK run")
+        return True, (
+            "*Daily heartbeat:* OK runs are posted once a day; "
+            f"{quiet} since the last message."
+        )
+
+    return manual, None
+
+
+def _since_text(value: object) -> str | None:
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return moment.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def next_state(
+    result: dict | None,
+    state: dict,
+    now: datetime,
+    *,
+    attempted: bool,
+    posted: bool,
+) -> dict:
+    """What the next run needs to know about this one."""
+    new = {
+        "last_ok_post_date": state.get("last_ok_post_date"),
+        "quiet_ok_runs": _count(state, "quiet_ok_runs"),
+        "unsuccessful_runs": _count(state, "unsuccessful_runs"),
+        "unsuccessful_since": state.get("unsuccessful_since"),
+    }
+
+    if not _succeeded(result):
+        if not new["unsuccessful_runs"]:
+            new["unsuccessful_since"] = now.isoformat(timespec="seconds")
+        new["unsuccessful_runs"] += 1
+        if posted:
+            new["quiet_ok_runs"] = 0
+    elif posted:
+        new["unsuccessful_runs"] = 0
+        new["unsuccessful_since"] = None
+        new["quiet_ok_runs"] = 0
+        if _status(result) == "ok":
+            new["last_ok_post_date"] = now.date().isoformat()
+    elif not attempted:
+        new["quiet_ok_runs"] += 1
+    # A successful run whose message did not go out changes nothing, so the
+    # next run makes the same decision and tries again.
+
+    return new
+
+
+def save_state(path: Path, state: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, indent=2))
+    except OSError as exc:
+        print(f"::warning::Could not save Slack notification state: {exc}")
+
+
 def main() -> int:
     run = find_latest_run()
     run_url = github_run_url()
@@ -201,28 +339,53 @@ def main() -> int:
     bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
     channel = os.getenv("SLACK_CHANNEL_ID", "").strip()
     webhook_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
+    use_bot = bool(bot_token and channel)
 
-    if bot_token and channel:
+    if not use_bot and not webhook_url:
+        print("No Slack destination configured; notification skipped.")
+        return 0
+
+    result = run[1] if run is not None else None
+    now = _now()
+    state_path = _state_file()
+    state = load_state(state_path) if state_path is not None else {}
+
+    if state_path is None:
+        post, note = True, None
+    else:
+        post, note = decide_post(result, state, now, manual=_is_manual_run())
+
+    posted = False
+    if not post:
+        quiet = _plural(_count(state, "quiet_ok_runs") + 1, "quiet OK run")
+        print(
+            "Slack notification skipped: OK run and today's OK message is already "
+            f"posted ({quiet} since the last message)."
+        )
+    elif use_bot:
         try:
-            send_via_bot(bot_token, channel, run, run_url)
+            send_via_bot(bot_token, channel, run, run_url, note)
+            posted = True
             print("Slack notification sent (bot upload).")
         except Exception as exc:
             print(f"::warning::Slack bot notification failed: {exc}")
-        return 0
-
-    if webhook_url:
-        if run is None:
+    else:
+        if result is None:
             payload = build_missing_result_payload(run_url)
         else:
-            payload = build_slack_payload(run[1], run_url)
+            payload = build_slack_payload(result, run_url, note)
         try:
             send_via_webhook(webhook_url, payload)
+            posted = True
             print("Slack notification sent (webhook).")
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
             print(f"::warning::Slack notification failed: {exc}")
-        return 0
 
-    print("No Slack destination configured; notification skipped.")
+    if state_path is not None:
+        save_state(
+            state_path,
+            next_state(result, state, now, attempted=post, posted=posted),
+        )
     return 0
 
 

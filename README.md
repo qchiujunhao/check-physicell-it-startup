@@ -167,8 +167,8 @@ manual dispatch. Configure these repository secrets:
 - `GALAXY_BASE_URL`
 - `GALAXY_API_KEY`
 - `GALAXY_USERNAME` and `GALAXY_PASSWORD` for authenticated UI verification.
-- `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` to post a per-run Slack message with
-  the run screenshot (see below), or `SLACK_WEBHOOK_URL` for a text-only message.
+- `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` to post Slack status messages with
+  the run screenshot (see below), or `SLACK_WEBHOOK_URL` for text-only messages.
 - `MONITOR_ALERT_WEBHOOK_URL` only if you also want threshold escalation alerts.
 
 The workflow uploads the `output/` directory as a workflow artifact and writes a
@@ -177,7 +177,8 @@ summary with status, timing, UI verification state, and artifact paths.
 The scheduled workflow runs at minute 17 instead of exactly on the hour to avoid
 the busiest GitHub Actions scheduling window. It also restores and saves
 `.monitor-state/alert-state.json` through the GitHub Actions cache so alerts can
-be based on consecutive runs rather than a single failure.
+be based on consecutive runs rather than a single failure. The same folder holds
+`.monitor-state/slack-notify-state.json`, which keeps OK runs quiet in Slack.
 
 ### Scheduled cleanup
 
@@ -205,13 +206,27 @@ apart from one that is merely slow to shut down.
 
 There are two independent Slack paths:
 
-- **Per-run notification** (`scripts/notify_slack.py`) posts one message on
-  every run — `ok`, `slow`, or `fail`.
+- **Status notification** (`scripts/notify_slack.py`) posts every `fail` and
+  `slow` run, and keeps `ok` runs quiet (see below).
 - **Escalation alert** (`scripts/evaluate_alert.py`) pages only after repeated
   failures. It is off unless `MONITOR_ALERT_WEBHOOK_URL` is set. Leave it unset
   to avoid receiving two messages for the same failure.
 
-The per-run notification has two delivery modes, preferred in this order:
+In the scheduled workflow an `ok` run is posted only when it is:
+
+- the first `ok` run after unsuccessful ones, marked *Recovered* with how many
+  runs failed and since when;
+- the first `ok` message of the UTC day, marked *Daily heartbeat* with how many
+  `ok` runs stayed quiet since the last message;
+- started by hand (`workflow_dispatch`).
+
+The daily heartbeat shows that the monitor itself is still running: if a day
+passes with no message at all, the schedule has stopped or keeps being skipped.
+This behaviour needs `SLACK_NOTIFY_STATE_FILE`, which the workflow sets. Without
+it, for example when running `python scripts/notify_slack.py` locally, every run
+is posted.
+
+The status notification has two delivery modes, preferred in this order:
 
 - **Bot token (recommended)** — set `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID`. It
   uploads the run screenshot (`connected.png` on success, `failure.png` on
