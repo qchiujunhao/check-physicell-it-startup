@@ -7,6 +7,9 @@ first successful message of the UTC day (a heartbeat showing that the monitor
 itself still runs), when it follows unsuccessful runs (a recovery), or when the
 run was started by hand. Without that variable every run is posted.
 
+The heartbeat is a plain message without a screenshot: a table of the
+successful runs since the last message, ending with this one.
+
 It is best-effort: a Slack problem is reported as a warning but does not fail
 the job. ``evaluate_alert.py`` is a separate path that only pages after
 repeated failures.
@@ -165,6 +168,12 @@ def build_missing_result_payload(run_url: str | None) -> dict:
     }
 
 
+def send_text_via_bot(token: str, channel: str, text: str) -> None:
+    from slack_sdk import WebClient
+
+    WebClient(token=token).chat_postMessage(channel=channel, text=text)
+
+
 def send_via_bot(
     token: str,
     channel: str,
@@ -228,6 +237,9 @@ def load_state(path: Path) -> dict:
     return state if isinstance(state, dict) else {}
 
 
+_MAX_TABLE_RUNS = 20
+
+
 def _count(state: dict, key: str) -> int:
     value = state.get(key)
     return value if isinstance(value, int) and value > 0 else 0
@@ -275,7 +287,7 @@ def decide_post(
             note += f", since {since}"
         return True, note + "."
 
-    if state.get("last_ok_post_date") != now.date().isoformat():
+    if heartbeat_due(result, state, now):
         quiet = _plural(_count(state, "quiet_ok_runs"), "other successful run")
         return True, (
             "*Daily heartbeat:* successful runs are posted once a day; "
@@ -283,6 +295,70 @@ def decide_post(
         )
 
     return manual, None
+
+
+def heartbeat_due(result: dict | None, state: dict, now: datetime) -> bool:
+    """A successful run with no failure to report and no message yet today."""
+    return (
+        _succeeded(result)
+        and not _count(state, "unsuccessful_runs")
+        and state.get("last_ok_post_date") != now.date().isoformat()
+    )
+
+
+def _run_entry(result: dict, now: datetime) -> dict:
+    seconds = result.get("startup_seconds")
+    return {
+        "at": str(result.get("timestamp") or now.isoformat(timespec="seconds")),
+        "status": _status(result),
+        "seconds": seconds if isinstance(seconds, int | float) else None,
+    }
+
+
+def _quiet_runs(state: dict) -> list[dict]:
+    runs = state.get("quiet_runs")
+    if not isinstance(runs, list):
+        return []
+    return [run for run in runs if isinstance(run, dict)][-_MAX_TABLE_RUNS:]
+
+
+def _table_row(run: dict) -> str:
+    try:
+        moment = datetime.fromisoformat(str(run.get("at")))
+        when = moment.astimezone(UTC).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        when = "unknown"
+    status = _LABEL.get(str(run.get("status")), str(run.get("status")).upper())
+    seconds = run.get("seconds")
+    startup = f"{seconds:.1f}s" if isinstance(seconds, int | float) else "-"
+    return f"{when:<16}  {status:<6}  {startup:>8}"
+
+
+def heartbeat_text(
+    result: dict, state: dict, now: datetime, run_url: str | None
+) -> str:
+    """The daily heartbeat: a table of successful runs since the last message."""
+    runs = _quiet_runs(state) + [_run_entry(result, now)]
+    rows = [f"{'Time (UTC)':<16}  {'Status':<6}  {'Startup':>8}"]
+    rows += [_table_row(run) for run in runs]
+
+    total = _count(state, "quiet_ok_runs") + 1
+    lines = [
+        ":white_check_mark: *PhysiCell Startup Monitor — Daily heartbeat*",
+        f"{_plural(total, 'successful run')} since the last message "
+        "(only one a day is posted):",
+    ]
+    hidden = _count(state, "quiet_ok_runs") - (len(runs) - 1)
+    if hidden > 0:
+        lines.append(f"_{_plural(hidden, 'earlier run')} not shown._")
+    lines.append("```\n" + "\n".join(rows) + "\n```")
+    lines.append(f"*Environment:* `{result.get('environment', 'unknown')}`")
+    tool_id = result.get("tool_id") or result.get("configured_tool_id")
+    if tool_id:
+        lines.append(f"*Tool:* `{tool_id}`")
+    if run_url:
+        lines.append(f"<{run_url}|View GitHub run>")
+    return "\n".join(lines)
 
 
 def _since_text(value: object) -> str | None:
@@ -305,6 +381,7 @@ def next_state(
     new = {
         "last_ok_post_date": state.get("last_ok_post_date"),
         "quiet_ok_runs": _count(state, "quiet_ok_runs"),
+        "quiet_runs": _quiet_runs(state),
         "unsuccessful_runs": _count(state, "unsuccessful_runs"),
         "unsuccessful_since": state.get("unsuccessful_since"),
     }
@@ -315,13 +392,18 @@ def next_state(
         new["unsuccessful_runs"] += 1
         if posted:
             new["quiet_ok_runs"] = 0
+            new["quiet_runs"] = []
     elif posted:
         new["unsuccessful_runs"] = 0
         new["unsuccessful_since"] = None
         new["quiet_ok_runs"] = 0
+        new["quiet_runs"] = []
         new["last_ok_post_date"] = now.date().isoformat()
     elif not attempted:
         new["quiet_ok_runs"] += 1
+        new["quiet_runs"] = (new["quiet_runs"] + [_run_entry(result, now)])[
+            -_MAX_TABLE_RUNS:
+        ]
     # A successful run whose message did not go out changes nothing, so the
     # next run makes the same decision and tries again.
 
@@ -358,6 +440,12 @@ def main() -> int:
         post, note = True, None
     else:
         post, note = decide_post(result, state, now, manual=_is_manual_run())
+    heartbeat = (
+        post
+        and state_path is not None
+        and note is not None
+        and heartbeat_due(result, state, now)
+    )
 
     posted = False
     if not post:
@@ -366,6 +454,23 @@ def main() -> int:
             "Slack notification skipped: successful run and today's message is already "
             f"posted ({quiet} since the last message)."
         )
+    elif heartbeat:
+        text = heartbeat_text(result, state, now, run_url)
+        try:
+            if use_bot:
+                send_text_via_bot(bot_token, channel, text)
+            else:
+                send_via_webhook(
+                    webhook_url,
+                    {
+                        "text": "PhysiCell Startup Monitor: daily heartbeat",
+                        "blocks": [_section(text)],
+                    },
+                )
+            posted = True
+            print("Slack heartbeat sent.")
+        except Exception as exc:
+            print(f"::warning::Slack heartbeat failed: {exc}")
     elif use_bot:
         try:
             send_via_bot(bot_token, channel, run, run_url, note)

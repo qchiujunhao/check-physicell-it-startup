@@ -222,8 +222,9 @@ workflow it is posted only when it is:
 
 - the first successful run after unsuccessful ones, marked *Recovered* with how
   many runs failed and since when;
-- the first successful message of the UTC day, marked *Daily heartbeat* with how
-  many successful runs stayed quiet since the last message;
+- the first successful message of the UTC day: a *Daily heartbeat* without a
+  screenshot, with a table (time, status, startup seconds) of the successful
+  runs since the last message, ending with this one;
 - started by hand (`workflow_dispatch`).
 
 The daily heartbeat shows that the monitor itself is still running: if a day

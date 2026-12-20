@@ -101,6 +101,7 @@ def test_posted_ok_records_the_day_and_clears_counters() -> None:
     assert new == {
         "last_ok_post_date": "2026-12-13",
         "quiet_ok_runs": 0,
+        "quiet_runs": [],
         "unsuccessful_runs": 0,
         "unsuccessful_since": None,
     }
@@ -208,7 +209,8 @@ def test_main_posts_failures_recoveries_and_one_ok_a_day(tmp_path, monkeypatch) 
     run = _Run(tmp_path, monkeypatch)
 
     heartbeat = run(OK, DAY_1)
-    assert "*Daily heartbeat:*" in heartbeat and "0 other successful" in heartbeat
+    assert "Daily heartbeat" in heartbeat
+    assert "1 successful run since the last message" in heartbeat
     assert run(OK, DAY_1_LATER) is None
 
     failure = run(FAIL, DAY_1_LATER)
@@ -222,7 +224,7 @@ def test_main_posts_failures_recoveries_and_one_ok_a_day(tmp_path, monkeypatch) 
     assert run(OK, DAY_1_LATER) is None
     assert run(OK, DAY_1_LATER) is None
     next_day = run(OK, DAY_2)
-    assert "2 other successful runs since the last message" in next_day
+    assert "3 successful runs since the last message" in next_day
 
     assert run(SLOW, DAY_2) is None
     timed_out = run(TIMED_OUT, DAY_2)
@@ -237,7 +239,7 @@ def test_main_retries_an_ok_message_that_did_not_go_out(tmp_path, monkeypatch) -
     run.fail_next_send = True
 
     assert run(OK, DAY_1) is None
-    assert "*Daily heartbeat:*" in run(OK, DAY_1_LATER)
+    assert "Daily heartbeat" in run(OK, DAY_1_LATER)
 
 
 def test_main_keeps_recovery_after_an_unsent_failure(tmp_path, monkeypatch) -> None:
@@ -274,3 +276,101 @@ def test_main_without_destination_leaves_state_alone(tmp_path, monkeypatch) -> N
 
     assert run(OK, DAY_1) is None
     assert not run.state_path.exists()
+
+
+def _ok_at(when: str, seconds: float, status: str = "ok") -> dict:
+    return {
+        "status": status,
+        "success": True,
+        "timestamp": when,
+        "startup_seconds": seconds,
+        "environment": "https://usegalaxy.org",
+        "tool_id": "physicell/1.0",
+    }
+
+
+def test_quiet_runs_are_remembered_for_the_table() -> None:
+    state = {"last_ok_post_date": "2026-12-13"}
+    run = _ok_at("2026-12-13T12:17:30+00:00", 156.04, "slow")
+    new = notify_slack.next_state(
+        run, state, DAY_1_LATER, attempted=False, posted=False
+    )
+    assert new["quiet_runs"] == [
+        {"at": "2026-12-13T12:17:30+00:00", "status": "slow", "seconds": 156.04}
+    ]
+    cleared = notify_slack.next_state(OK, new, DAY_2, attempted=True, posted=True)
+    assert cleared["quiet_runs"] == []
+
+
+def test_quiet_runs_are_capped() -> None:
+    state = {"last_ok_post_date": "2026-12-13"}
+    for _ in range(25):
+        state = notify_slack.next_state(
+            OK, state, DAY_1_LATER, attempted=False, posted=False
+        )
+    assert state["quiet_ok_runs"] == 25
+    assert len(state["quiet_runs"]) == notify_slack._MAX_TABLE_RUNS
+
+
+def test_heartbeat_text_is_a_table_ending_with_this_run() -> None:
+    state = {
+        "quiet_ok_runs": 2,
+        "quiet_runs": [
+            {"at": "2026-12-13T00:17:40+00:00", "status": "ok", "seconds": 12.3},
+            {"at": "2026-12-13T12:17:30+00:00", "status": "slow", "seconds": 156.04},
+        ],
+    }
+    text = notify_slack.heartbeat_text(
+        _ok_at("2026-12-14T06:17:50+00:00", 11.8), state, DAY_2, "https://run/3"
+    )
+
+    assert text.splitlines()[0].endswith(
+        "*PhysiCell Startup Monitor — Daily heartbeat*"
+    )
+    assert text.splitlines()[1] == (
+        "3 successful runs since the last message (only one a day is posted):"
+    )
+    table = text.split("```")[1].strip().splitlines()
+    assert table == [
+        "Time (UTC)        Status   Startup",
+        "2026-12-13 00:17  OK         12.3s",
+        "2026-12-13 12:17  SLOW      156.0s",
+        "2026-12-14 06:17  OK         11.8s",
+    ]
+    assert "*Tool:* `physicell/1.0`" in text
+    assert text.endswith("<https://run/3|View GitHub run>")
+    assert "not shown" not in text
+
+
+def test_heartbeat_text_says_how_many_rows_were_dropped() -> None:
+    state = {"quiet_ok_runs": 23, "quiet_runs": [{"at": "x", "status": "ok"}] * 20}
+    text = notify_slack.heartbeat_text(OK, state, DAY_2, None)
+    assert "_3 earlier runs not shown._" in text
+    assert "unknown           OK             -" in text
+
+
+def test_bot_heartbeat_is_a_plain_message(tmp_path, monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        notify_slack, "send_text_via_bot", lambda *a: calls.append(("text", a[2]))
+    )
+    monkeypatch.setattr(
+        notify_slack, "send_via_bot", lambda *a, **k: calls.append(("upload", a))
+    )
+    monkeypatch.setattr(notify_slack, "OUTPUT_DIR", tmp_path / "output")
+    run_dir = tmp_path / "output" / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "result.json").write_text(json.dumps(OK))
+    (run_dir / "connected.png").write_bytes(b"x")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C1")
+    monkeypatch.setenv("SLACK_NOTIFY_STATE_FILE", str(tmp_path / "s.json"))
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.setattr(notify_slack, "_now", lambda: DAY_1)
+
+    notify_slack.main()
+    (tmp_path / "s.json").write_text(json.dumps({"unsuccessful_runs": 1}))
+    notify_slack.main()
+
+    assert [kind for kind, _ in calls] == ["text", "upload"]
+    assert "```" in calls[0][1]
