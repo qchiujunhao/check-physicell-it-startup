@@ -20,10 +20,23 @@ OK = {"status": "ok", "success": True}
 SLOW = {"status": "slow", "success": True}
 FAIL = {"status": "fail", "success": False, "failure_stage": "entry_point"}
 TIMED_OUT = {"status": "slow", "success": False, "timed_out": True}
+NEVER_STARTED = {"status": "slow", "timed_out": True}
 
 
-@pytest.mark.parametrize("result", [FAIL, SLOW, TIMED_OUT, None])
-def test_anything_but_ok_is_always_posted(result) -> None:
+def test_slow_run_that_started_is_quiet_like_ok() -> None:
+    state = {"last_ok_post_date": "2026-12-13"}
+    assert notify_slack.decide_post(SLOW, state, DAY_1_LATER) == (False, None)
+
+
+def test_slow_run_can_be_the_heartbeat_or_the_recovery() -> None:
+    _, heartbeat = notify_slack.decide_post(SLOW, {}, DAY_1)
+    _, recovery = notify_slack.decide_post(SLOW, {"unsuccessful_runs": 1}, DAY_1)
+    assert heartbeat.startswith("*Daily heartbeat:*")
+    assert recovery.startswith("*Recovered:*")
+
+
+@pytest.mark.parametrize("result", [FAIL, TIMED_OUT, NEVER_STARTED, None])
+def test_unsuccessful_runs_are_always_posted(result) -> None:
     quiet_day = {"last_ok_post_date": "2026-12-13"}
     assert notify_slack.decide_post(result, quiet_day, DAY_1_LATER) == (True, None)
 
@@ -34,13 +47,13 @@ def test_first_ok_of_the_day_is_a_heartbeat() -> None:
 
     assert post
     assert note.startswith("*Daily heartbeat:*")
-    assert "2 other OK runs since the last message" in note
+    assert "2 other successful runs since the last message" in note
 
 
 def test_ok_with_no_history_is_a_heartbeat() -> None:
     post, note = notify_slack.decide_post(OK, {}, DAY_1)
     assert post
-    assert "0 other OK runs" in note
+    assert "0 other successful runs" in note
 
 
 def test_later_ok_on_the_same_day_is_quiet() -> None:
@@ -64,7 +77,7 @@ def test_ok_after_unsuccessful_runs_is_a_recovery() -> None:
 
     assert post
     assert note == (
-        "*Recovered:* first OK run after 2 unsuccessful runs, "
+        "*Recovered:* first successful run after 2 unsuccessful runs, "
         "since 2026-12-13 00:17 UTC."
     )
 
@@ -72,7 +85,7 @@ def test_ok_after_unsuccessful_runs_is_a_recovery() -> None:
 def test_recovery_note_survives_a_bad_timestamp() -> None:
     state = {"unsuccessful_runs": 1, "unsuccessful_since": "garbage"}
     _, note = notify_slack.decide_post(OK, state, DAY_1)
-    assert note == "*Recovered:* first OK run after 1 unsuccessful run."
+    assert note == "*Recovered:* first successful run after 1 unsuccessful run."
 
 
 def test_quiet_ok_is_counted() -> None:
@@ -116,16 +129,24 @@ def test_posted_failure_resets_the_quiet_count() -> None:
     assert new["quiet_ok_runs"] == 0
 
 
-def test_startup_that_never_finished_counts_as_unsuccessful() -> None:
-    new = notify_slack.next_state(TIMED_OUT, {}, DAY_1, attempted=True, posted=True)
+@pytest.mark.parametrize("result", [TIMED_OUT, NEVER_STARTED])
+def test_startup_that_never_finished_counts_as_unsuccessful(result) -> None:
+    new = notify_slack.next_state(result, {}, DAY_1, attempted=True, posted=True)
     assert new["unsuccessful_runs"] == 1
+    assert new["last_ok_post_date"] is None
 
 
-def test_posted_slow_run_ends_the_streak_but_is_not_the_daily_ok() -> None:
+def test_posted_slow_run_ends_the_streak_and_counts_as_the_daily_message() -> None:
     state = {"unsuccessful_runs": 1, "unsuccessful_since": "x"}
     new = notify_slack.next_state(SLOW, state, DAY_1, attempted=True, posted=True)
     assert new["unsuccessful_runs"] == 0
-    assert new["last_ok_post_date"] is None
+    assert new["last_ok_post_date"] == "2026-12-13"
+
+
+def test_quiet_slow_run_is_counted() -> None:
+    state = {"last_ok_post_date": "2026-12-13"}
+    new = notify_slack.next_state(SLOW, state, DAY_1, attempted=False, posted=False)
+    assert new["quiet_ok_runs"] == 1
 
 
 @pytest.mark.parametrize("content", ["", "not json", "[1, 2]", '{"quiet_ok_runs": -4}'])
@@ -187,7 +208,7 @@ def test_main_posts_failures_recoveries_and_one_ok_a_day(tmp_path, monkeypatch) 
     run = _Run(tmp_path, monkeypatch)
 
     heartbeat = run(OK, DAY_1)
-    assert "*Daily heartbeat:*" in heartbeat and "0 other OK runs" in heartbeat
+    assert "*Daily heartbeat:*" in heartbeat and "0 other successful" in heartbeat
     assert run(OK, DAY_1_LATER) is None
 
     failure = run(FAIL, DAY_1_LATER)
@@ -195,17 +216,20 @@ def test_main_posts_failures_recoveries_and_one_ok_a_day(tmp_path, monkeypatch) 
     assert run(None, DAY_1_LATER).startswith("<@U123>")
 
     recovery = run(OK, DAY_1_LATER)
-    assert "*Recovered:* first OK run after 2 unsuccessful runs" in recovery
+    assert "*Recovered:* first successful run after 2 unsuccessful" in recovery
     assert "<@U123>" not in recovery
 
     assert run(OK, DAY_1_LATER) is None
     assert run(OK, DAY_1_LATER) is None
     next_day = run(OK, DAY_2)
-    assert "2 other OK runs since the last message" in next_day
+    assert "2 other successful runs since the last message" in next_day
 
-    assert run(SLOW, DAY_2) is not None
+    assert run(SLOW, DAY_2) is None
+    timed_out = run(TIMED_OUT, DAY_2)
+    assert ":warning:" in timed_out and "<@U123>" not in timed_out
+    assert "*Recovered:*" in run(SLOW, DAY_2)
     assert run(OK, DAY_2) is None
-    assert len(run.sent) == 6
+    assert len(run.sent) == 7
 
 
 def test_main_retries_an_ok_message_that_did_not_go_out(tmp_path, monkeypatch) -> None:

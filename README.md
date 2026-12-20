@@ -178,7 +178,8 @@ The scheduled workflow runs at minute 17 instead of exactly on the hour to avoid
 the busiest GitHub Actions scheduling window. It also restores and saves
 `.monitor-state/alert-state.json` through the GitHub Actions cache so alerts can
 be based on consecutive runs rather than a single failure. The same folder holds
-`.monitor-state/slack-notify-state.json`, which keeps OK runs quiet in Slack.
+`.monitor-state/slack-notify-state.json`, which keeps successful runs quiet in
+Slack.
 
 ### Scheduled cleanup
 
@@ -206,18 +207,23 @@ apart from one that is merely slow to shut down.
 
 There are two independent Slack paths:
 
-- **Status notification** (`scripts/notify_slack.py`) posts every `fail` and
-  `slow` run, and keeps `ok` runs quiet (see below).
+- **Status notification** (`scripts/notify_slack.py`) posts every unsuccessful
+  run and keeps successful ones quiet (see below).
 - **Escalation alert** (`scripts/evaluate_alert.py`) pages only after repeated
   failures. It is off unless `MONITOR_ALERT_WEBHOOK_URL` is set. Leave it unset
   to avoid receiving two messages for the same failure.
 
-In the scheduled workflow an `ok` run is posted only when it is:
+A run is unsuccessful when it is `fail`, left no `result.json`, or is `slow`
+with `timed_out` (the tool never finished starting). These are always posted;
+only `fail` and a missing result `@`-mention.
 
-- the first `ok` run after unsuccessful ones, marked *Recovered* with how many
-  runs failed and since when;
-- the first `ok` message of the UTC day, marked *Daily heartbeat* with how many
-  `ok` runs stayed quiet since the last message;
+A successful run is `ok`, or `slow` with the tool started. In the scheduled
+workflow it is posted only when it is:
+
+- the first successful run after unsuccessful ones, marked *Recovered* with how
+  many runs failed and since when;
+- the first successful message of the UTC day, marked *Daily heartbeat* with how
+  many successful runs stayed quiet since the last message;
 - started by hand (`workflow_dispatch`).
 
 The daily heartbeat shows that the monitor itself is still running: if a day

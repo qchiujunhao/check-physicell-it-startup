@@ -1,8 +1,9 @@
 """Post the monitor's status to Slack.
 
-A run that failed, was slow, or left no result is always posted. OK runs are
-kept quiet when ``SLACK_NOTIFY_STATE_FILE`` is set: one is posted only when it
-is the first OK message of the UTC day (a heartbeat showing that the monitor
+A run that failed, left no result, or never finished starting (``timed_out``)
+is always posted. Successful runs -- ``ok``, or ``slow`` but started -- are kept
+quiet when ``SLACK_NOTIFY_STATE_FILE`` is set: one is posted only when it is the
+first successful message of the UTC day (a heartbeat showing that the monitor
 itself still runs), when it follows unsuccessful runs (a recovery), or when the
 run was started by hand. Without that variable every run is posted.
 
@@ -243,37 +244,41 @@ def _status(result: dict | None) -> str:
 
 
 def _succeeded(result: dict | None) -> bool:
-    """False for a failed run, a missing result, or a startup that never finished."""
-    if result is None or _status(result) == "fail":
+    """False for a failed run, a missing result, or a startup that never finished.
+
+    True for ``ok`` and for a ``slow`` run whose tool did start.
+    """
+    if result is None or _status(result) not in ("ok", "slow"):
         return False
-    return result.get("success") is not False
+    return result.get("success") is not False and not result.get("timed_out")
 
 
 def decide_post(
     result: dict | None, state: dict, now: datetime, manual: bool = False
 ) -> tuple[bool, str | None]:
-    """Whether to post this run, and the line explaining why an OK run is posted.
+    """Whether to post this run, and the line explaining why a successful run is posted.
 
-    Anything other than an OK run is always posted. An OK run is posted when it
-    ends a streak of unsuccessful runs, when no OK message has been posted yet
-    on this UTC day, or when the run was started by hand.
+    An unsuccessful run is always posted. A successful one (``ok``, or ``slow``
+    but started) is posted when it ends a streak of unsuccessful runs, when no
+    successful run has been posted yet on this UTC day, or when the run was
+    started by hand.
     """
-    if _status(result) != "ok":
+    if not _succeeded(result):
         return True, None
 
     unsuccessful = _count(state, "unsuccessful_runs")
     if unsuccessful:
         runs = _plural(unsuccessful, "unsuccessful run")
-        note = f"*Recovered:* first OK run after {runs}"
+        note = f"*Recovered:* first successful run after {runs}"
         since = _since_text(state.get("unsuccessful_since"))
         if since:
             note += f", since {since}"
         return True, note + "."
 
     if state.get("last_ok_post_date") != now.date().isoformat():
-        quiet = _plural(_count(state, "quiet_ok_runs"), "other OK run")
+        quiet = _plural(_count(state, "quiet_ok_runs"), "other successful run")
         return True, (
-            "*Daily heartbeat:* OK runs are posted once a day; "
+            "*Daily heartbeat:* successful runs are posted once a day; "
             f"{quiet} since the last message."
         )
 
@@ -314,8 +319,7 @@ def next_state(
         new["unsuccessful_runs"] = 0
         new["unsuccessful_since"] = None
         new["quiet_ok_runs"] = 0
-        if _status(result) == "ok":
-            new["last_ok_post_date"] = now.date().isoformat()
+        new["last_ok_post_date"] = now.date().isoformat()
     elif not attempted:
         new["quiet_ok_runs"] += 1
     # A successful run whose message did not go out changes nothing, so the
@@ -357,9 +361,9 @@ def main() -> int:
 
     posted = False
     if not post:
-        quiet = _plural(_count(state, "quiet_ok_runs") + 1, "quiet OK run")
+        quiet = _plural(_count(state, "quiet_ok_runs") + 1, "quiet successful run")
         print(
-            "Slack notification skipped: OK run and today's OK message is already "
+            "Slack notification skipped: successful run and today's message is already "
             f"posted ({quiet} since the last message)."
         )
     elif use_bot:
