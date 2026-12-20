@@ -7,8 +7,10 @@ first successful message of the UTC day (a heartbeat showing that the monitor
 itself still runs), when it follows unsuccessful runs (a recovery), or when the
 run was started by hand. Without that variable every run is posted.
 
-The heartbeat is a plain message without a screenshot: a table of the
-successful runs since the last message, ending with this one.
+The heartbeat is a message without a screenshot: a Slack table block of the
+successful runs since the last message, ending with this one. Its text, with the
+table in a code block, is the notification preview and is sent on its own if
+Slack refuses the table.
 
 It is best-effort: a Slack problem is reported as a warning but does not fail
 the job. ``evaluate_alert.py`` is a separate path that only pages after
@@ -168,10 +170,16 @@ def build_missing_result_payload(run_url: str | None) -> dict:
     }
 
 
-def send_text_via_bot(token: str, channel: str, text: str) -> None:
+def send_text_via_bot(
+    token: str, channel: str, text: str, blocks: list[dict] | None = None
+) -> None:
     from slack_sdk import WebClient
 
-    WebClient(token=token).chat_postMessage(channel=channel, text=text)
+    client = WebClient(token=token)
+    if blocks:
+        client.chat_postMessage(channel=channel, text=text, blocks=blocks)
+    else:
+        client.chat_postMessage(channel=channel, text=text)
 
 
 def send_via_bot(
@@ -322,7 +330,10 @@ def _quiet_runs(state: dict) -> list[dict]:
     return [run for run in runs if isinstance(run, dict)][-_MAX_TABLE_RUNS:]
 
 
-def _table_row(run: dict) -> str:
+_TABLE_HEADER = ("Time (UTC)", "Status", "Startup")
+
+
+def _row_values(run: dict) -> tuple[str, str, float | None, str]:
     try:
         moment = datetime.fromisoformat(str(run.get("at")))
         when = moment.astimezone(UTC).strftime("%Y-%m-%d %H:%M")
@@ -330,34 +341,87 @@ def _table_row(run: dict) -> str:
         when = "unknown"
     status = _LABEL.get(str(run.get("status")), str(run.get("status")).upper())
     seconds = run.get("seconds")
-    startup = f"{seconds:.1f}s" if isinstance(seconds, int | float) else "-"
+    if not isinstance(seconds, int | float):
+        return when, status, None, "-"
+    return when, status, round(float(seconds), 1), f"{seconds:.1f}s"
+
+
+def _table_row(run: dict) -> str:
+    when, status, _, startup = _row_values(run)
     return f"{when:<16}  {status:<6}  {startup:>8}"
 
 
-def heartbeat_text(
-    result: dict, state: dict, now: datetime, run_url: str | None
-) -> str:
-    """The daily heartbeat: a table of successful runs since the last message."""
-    runs = _quiet_runs(state) + [_run_entry(result, now)]
-    rows = [f"{'Time (UTC)':<16}  {'Status':<6}  {'Startup':>8}"]
-    rows += [_table_row(run) for run in runs]
+def _heartbeat_runs(result: dict, state: dict, now: datetime) -> list[dict]:
+    return _quiet_runs(state) + [_run_entry(result, now)]
 
+
+def _heartbeat_intro(state: dict, shown: int) -> list[str]:
     total = _count(state, "quiet_ok_runs") + 1
     lines = [
         ":white_check_mark: *PhysiCell Startup Monitor — Daily heartbeat*",
         f"{_plural(total, 'successful run')} since the last message "
         "(only one a day is posted):",
     ]
-    hidden = _count(state, "quiet_ok_runs") - (len(runs) - 1)
+    hidden = total - shown
     if hidden > 0:
         lines.append(f"_{_plural(hidden, 'earlier run')} not shown._")
-    lines.append("```\n" + "\n".join(rows) + "\n```")
-    lines.append(f"*Environment:* `{result.get('environment', 'unknown')}`")
+    return lines
+
+
+def _heartbeat_footer(result: dict, run_url: str | None) -> list[str]:
+    lines = [f"*Environment:* `{result.get('environment', 'unknown')}`"]
     tool_id = result.get("tool_id") or result.get("configured_tool_id")
     if tool_id:
         lines.append(f"*Tool:* `{tool_id}`")
     if run_url:
         lines.append(f"<{run_url}|View GitHub run>")
+    return lines
+
+
+def heartbeat_blocks(
+    result: dict, state: dict, now: datetime, run_url: str | None
+) -> list[dict]:
+    """The daily heartbeat as Block Kit, with a native Slack table."""
+    runs = _heartbeat_runs(result, state, now)
+    rows = [[{"type": "raw_text", "text": title} for title in _TABLE_HEADER]]
+    for run in runs:
+        when, status, seconds, startup = _row_values(run)
+        if seconds is None:
+            startup_cell = {"type": "raw_text", "text": startup}
+        else:
+            startup_cell = {"type": "raw_number", "value": seconds, "text": startup}
+        rows.append(
+            [
+                {"type": "raw_text", "text": when},
+                {"type": "raw_text", "text": status},
+                startup_cell,
+            ]
+        )
+    return [
+        _section("\n".join(_heartbeat_intro(state, len(runs)))),
+        {
+            "type": "table",
+            "column_settings": [{}, {}, {"align": "right"}],
+            "rows": rows,
+        },
+        _section("\n".join(_heartbeat_footer(result, run_url))),
+    ]
+
+
+def heartbeat_text(
+    result: dict, state: dict, now: datetime, run_url: str | None
+) -> str:
+    """The heartbeat as text, with the table in a code block.
+
+    Used as the notification preview, and as the whole message if Slack
+    refuses the table block.
+    """
+    runs = _heartbeat_runs(result, state, now)
+    header = f"{_TABLE_HEADER[0]:<16}  {_TABLE_HEADER[1]:<6}  {_TABLE_HEADER[2]:>8}"
+    table = [header] + [_table_row(run) for run in runs]
+    lines = _heartbeat_intro(state, len(runs))
+    lines.append("```\n" + "\n".join(table) + "\n```")
+    lines += _heartbeat_footer(result, run_url)
     return "\n".join(lines)
 
 
@@ -456,19 +520,26 @@ def main() -> int:
         )
     elif heartbeat:
         text = heartbeat_text(result, state, now, run_url)
+        blocks = heartbeat_blocks(result, state, now, run_url)
         try:
-            if use_bot:
-                send_text_via_bot(bot_token, channel, text)
-            else:
-                send_via_webhook(
-                    webhook_url,
-                    {
-                        "text": "PhysiCell Startup Monitor: daily heartbeat",
-                        "blocks": [_section(text)],
-                    },
+            try:
+                if use_bot:
+                    send_text_via_bot(bot_token, channel, text, blocks)
+                else:
+                    send_via_webhook(webhook_url, {"text": text, "blocks": blocks})
+                how = "table"
+            except Exception as exc:
+                print(
+                    f"::warning::Slack refused the heartbeat table ({exc}); "
+                    "sending it as text."
                 )
+                if use_bot:
+                    send_text_via_bot(bot_token, channel, text)
+                else:
+                    send_via_webhook(webhook_url, {"text": text})
+                how = "text"
             posted = True
-            print("Slack heartbeat sent.")
+            print(f"Slack heartbeat sent ({how}).")
         except Exception as exc:
             print(f"::warning::Slack heartbeat failed: {exc}")
     elif use_bot:

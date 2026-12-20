@@ -184,7 +184,7 @@ class _Run:
 
     def _send(self, payload: dict) -> None:
         if self.fail_next_send:
-            self.fail_next_send = False
+            self.fail_next_send -= 1
             raise OSError("slack is down")
         self.sent.append(payload)
 
@@ -236,7 +236,7 @@ def test_main_posts_failures_recoveries_and_one_ok_a_day(tmp_path, monkeypatch) 
 
 def test_main_retries_an_ok_message_that_did_not_go_out(tmp_path, monkeypatch) -> None:
     run = _Run(tmp_path, monkeypatch)
-    run.fail_next_send = True
+    run.fail_next_send = 2  # the table and the text fallback
 
     assert run(OK, DAY_1) is None
     assert "Daily heartbeat" in run(OK, DAY_1_LATER)
@@ -374,3 +374,80 @@ def test_bot_heartbeat_is_a_plain_message(tmp_path, monkeypatch) -> None:
 
     assert [kind for kind, _ in calls] == ["text", "upload"]
     assert "```" in calls[0][1]
+
+
+def test_heartbeat_blocks_use_a_native_table() -> None:
+    state = {
+        "quiet_ok_runs": 1,
+        "quiet_runs": [{"at": "2026-12-13T12:17:30+00:00", "status": "slow"}],
+    }
+    blocks = notify_slack.heartbeat_blocks(
+        _ok_at("2026-12-14T06:17:50+00:00", 11.84), state, DAY_2, "https://run/3"
+    )
+
+    intro, table, footer = blocks
+    assert "Daily heartbeat" in intro["text"]["text"]
+    assert "2 successful runs since the last message" in intro["text"]["text"]
+    assert table["type"] == "table"
+    assert table["column_settings"] == [{}, {}, {"align": "right"}]
+    assert table["rows"] == [
+        [
+            {"type": "raw_text", "text": "Time (UTC)"},
+            {"type": "raw_text", "text": "Status"},
+            {"type": "raw_text", "text": "Startup"},
+        ],
+        [
+            {"type": "raw_text", "text": "2026-12-13 12:17"},
+            {"type": "raw_text", "text": "SLOW"},
+            {"type": "raw_text", "text": "-"},
+        ],
+        [
+            {"type": "raw_text", "text": "2026-12-14 06:17"},
+            {"type": "raw_text", "text": "OK"},
+            {"type": "raw_number", "value": 11.8, "text": "11.8s"},
+        ],
+    ]
+    assert footer["text"]["text"].endswith("<https://run/3|View GitHub run>")
+
+
+def _heartbeat_run(tmp_path, monkeypatch, send) -> None:
+    monkeypatch.setattr(notify_slack, "send_via_webhook", send)
+    monkeypatch.setattr(notify_slack, "OUTPUT_DIR", tmp_path / "output")
+    run_dir = tmp_path / "output" / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "result.json").write_text(json.dumps(OK))
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.example/x")
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.setenv("SLACK_NOTIFY_STATE_FILE", str(tmp_path / "s.json"))
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.setattr(notify_slack, "_now", lambda: DAY_1)
+    notify_slack.main()
+
+
+def test_webhook_heartbeat_sends_table_with_text_preview(tmp_path, monkeypatch) -> None:
+    sent = []
+    _heartbeat_run(tmp_path, monkeypatch, lambda _url, payload: sent.append(payload))
+
+    assert len(sent) == 1
+    assert [block["type"] for block in sent[0]["blocks"]] == [
+        "section",
+        "table",
+        "section",
+    ]
+    assert "```" in sent[0]["text"]
+
+
+def test_refused_table_falls_back_to_text(tmp_path, monkeypatch, capsys) -> None:
+    sent = []
+
+    def send(_url, payload):
+        if "blocks" in payload:
+            raise OSError("HTTP Error 400: invalid_blocks")
+        sent.append(payload)
+
+    _heartbeat_run(tmp_path, monkeypatch, send)
+
+    assert len(sent) == 1 and "```" in sent[0]["text"]
+    assert "Slack heartbeat sent (text)" in capsys.readouterr().out
+    state = json.loads((tmp_path / "s.json").read_text())
+    assert state["last_ok_post_date"] == "2026-12-13"
