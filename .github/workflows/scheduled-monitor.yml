@@ -59,9 +59,10 @@ jobs:
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           SLACK_MENTION_USER_ID: ${{ vars.SLACK_MENTION_USER_ID }}
-          # Lets OK runs stay quiet: only failures, recoveries and one OK
-          # message a day are posted. Kept in the cached .monitor-state folder.
+          # Keeps the channel quiet: alerts after repeated failures, the
+          # recovery, and one summary a day. Kept in the cached .monitor-state.
           SLACK_NOTIFY_STATE_FILE: .monitor-state/slack-notify-state.json
+          SLACK_ALERT_AFTER_FAILURES: ${{ vars.SLACK_ALERT_AFTER_FAILURES }}
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
       - name: Evaluate alert

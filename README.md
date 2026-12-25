@@ -178,8 +178,8 @@ The scheduled workflow runs at minute 17 instead of exactly on the hour to avoid
 the busiest GitHub Actions scheduling window. It also restores and saves
 `.monitor-state/alert-state.json` through the GitHub Actions cache so alerts can
 be based on consecutive runs rather than a single failure. The same folder holds
-`.monitor-state/slack-notify-state.json`, which keeps successful runs quiet in
-Slack.
+`.monitor-state/slack-notify-state.json`, which keeps Slack quiet between
+alerts and daily summaries.
 
 ### Scheduled cleanup
 
@@ -207,39 +207,42 @@ apart from one that is merely slow to shut down.
 
 There are two independent Slack paths:
 
-- **Status notification** (`scripts/notify_slack.py`) posts every unsuccessful
-  run and keeps successful ones quiet (see below).
+- **Status notification** (`scripts/notify_slack.py`) keeps the channel quiet:
+  repeated failures, recoveries, and one summary a day (see below).
 - **Escalation alert** (`scripts/evaluate_alert.py`) pages only after repeated
   failures. It is off unless `MONITOR_ALERT_WEBHOOK_URL` is set. Leave it unset
   to avoid receiving two messages for the same failure.
 
 A run is unsuccessful when it is `fail`, left no `result.json`, or is `slow`
-with `timed_out` (the tool never finished starting). These are always posted;
-only `fail` and a missing result `@`-mention.
+with `timed_out` (the tool never finished starting). A successful run is `ok`,
+or `slow` with the tool started. In the scheduled workflow:
 
-A successful run is `ok`, or `slow` with the tool started. In the scheduled
-workflow it is posted only when it is:
+- **Alert** — posted when `SLACK_ALERT_AFTER_FAILURES` (default 2) unsuccessful
+  runs happen in a row, marked *Failing* with the count and start time. `fail`
+  and a missing result `@`-mention. A single failure that clears up by the next
+  run is not posted on its own.
+- **Still failing** — while the streak lasts, at most one reminder per UTC day,
+  without a mention.
+- **Recovered** — the first successful run after an alert.
+- **Daily summary** — the first successful run of the UTC day otherwise posts
+  a Slack table (time, status, startup seconds, failure stage) of every run since
+  the last message, failures that cleared up included. If Slack refuses the
+  table, the same table is sent as text.
+- **Manual runs** (`workflow_dispatch`) are always posted.
 
-- the first successful run after unsuccessful ones, marked *Recovered* with how
-  many runs failed and since when;
-- the first successful message of the UTC day: a *Daily heartbeat* without a
-  screenshot, with a Slack table (time, status, startup seconds) of the
-  successful runs since the last message, ending with this one. If Slack
-  refuses the table, the same table is sent as text;
-- started by hand (`workflow_dispatch`).
-
-The daily heartbeat shows that the monitor itself is still running: if a day
+The daily summary also shows that the monitor itself is still running: if a day
 passes with no message at all, the schedule has stopped or keeps being skipped.
-This behaviour needs `SLACK_NOTIFY_STATE_FILE`, which the workflow sets. Without
-it, for example when running `python scripts/notify_slack.py` locally, every run
-is posted.
+No message unfurls link previews. This behaviour needs `SLACK_NOTIFY_STATE_FILE`,
+which the workflow sets. Without it, for example when running
+`python scripts/notify_slack.py` locally, every run is posted.
 
 The status notification has two delivery modes, preferred in this order:
 
 - **Bot token (recommended)** — set `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID`. It
-  uploads the run screenshot (`connected.png` on success, `failure.png` on
-  failure) with the status as the file comment. This is the only mode that can
-  attach the image, because Incoming Webhooks cannot upload files.
+  posts the message, then uploads the run screenshot (`connected.png` on
+  success, `failure.png` on failure) as a reply in its thread, so the channel
+  shows text only. The daily summary has no screenshot. This is the only mode
+  that can attach the image, because Incoming Webhooks cannot upload files.
 - **Incoming Webhook** — set `SLACK_WEBHOOK_URL`. Text-only; no screenshot. Used
   as a fallback only when no bot token is set.
 
@@ -254,8 +257,9 @@ a monitor run to test it.
 To be `@`-mentioned only when a run fails, set `SLACK_MENTION_USER_ID` to your
 Slack member ID (profile → More → Copy member ID; it starts with `U`). Use a
 comma- or space-separated list to mention several people. It is not secret, so
-set it as a repository **variable**. Successful and slow runs are not mentioned,
-and mentioned users must be members of the channel to actually be notified.
+set it as a repository **variable**. Only alerts for `fail` and missing results
+mention; reminders, recoveries and summaries do not. Mentioned users must be
+members of the channel to actually be notified.
 
 Optional repository variables:
 
@@ -263,6 +267,7 @@ Optional repository variables:
 |---|---|---|
 | `PHYSICELL_TOOL_VERSION_POLICY` | `latest` | Override the tool-version policy used by the scheduled monitor. |
 | `SLACK_MENTION_USER_ID` | | Slack member ID(s) (`U…`, comma/space-separated) to `@`-mention when a run fails. Empty disables mentions. |
+| `SLACK_ALERT_AFTER_FAILURES` | `2` | Unsuccessful runs in a row before a Slack alert. `1` alerts on every new failure streak. |
 | `ALERT_FAILURE_THRESHOLD` | `2` | Number of consecutive `fail` or `slow` results before sending a threshold alert. |
 | `ALERT_IMMEDIATE_STAGES` | `authentication,tool_not_available` | Comma-separated failure stages that alert immediately on a new signature. |
 | `ALERT_COUNT_STATUSES` | `fail` | Result statuses that count toward the consecutive alert threshold. Add `slow` to also page on slow startups. |
